@@ -13,10 +13,12 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
 import io.github.libregeek.fernix.data.db.TrackRow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
 
 /** What the UI needs to know about playback; the details of a track come from the database. */
 data class PlaybackUiState(
@@ -30,6 +32,8 @@ data class PlaybackUiState(
     val durationMs: Long = 0,
     val queueSize: Int = 0,
     val currentIndex: Int = -1,
+    /** False on the last track of the queue (repeat off): Next is then refused, so the UI greys it out. */
+    val hasNext: Boolean = false,
     val shuffle: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
     val error: String? = null,
@@ -91,6 +95,15 @@ class PlaybackController(
         }
     }
 
+    private companion object {
+        /**
+         * Most tracks one queue holds. A queue of tens of thousands froze the screen while it was built and
+         * stalled the Bluetooth service, which reads the queue (spec/architecture.md §8).
+         */
+        const val MAX_QUEUE = 2000
+        const val MAX_BEFORE = 500
+    }
+
     /** Connects to the service if not already; also lets the UI pick up a session that is already playing. */
     fun connect() {
         if (controller != null || connecting) return
@@ -125,9 +138,20 @@ class PlaybackController(
         }
     }
 
-    /** Replaces the queue with [tracks] and starts at [startIndex]; the queue is not capped. */
-    fun play(tracks: List<TrackRow>, startIndex: Int = 0, shuffle: Boolean = false) {
-        val start = tracks.getOrNull(startIndex)
+    /**
+     * The part of [tracks] that is queued: all of it up to [MAX_QUEUE] tracks, else that many around [startIndex]
+     * (at most [MAX_BEFORE] of them before it). Also gives the index in [tracks] where the part begins.
+     */
+    private fun window(tracks: List<TrackRow>, startIndex: Int): Pair<List<TrackRow>, Int> {
+        if (tracks.size <= MAX_QUEUE) return tracks to 0
+        val from = (startIndex.coerceIn(0, tracks.lastIndex) - MAX_BEFORE).coerceIn(0, tracks.size - MAX_QUEUE)
+        return tracks.subList(from, from + MAX_QUEUE) to from
+    }
+
+    /** Replaces the queue with [tracks] and starts at [startIndex]; the queue holds at most [MAX_QUEUE] tracks. */
+    fun play(all: List<TrackRow>, startIndex: Int = 0, shuffle: Boolean = false) {
+        val (tracks, from) = window(all, startIndex)
+        val start = tracks.getOrNull(startIndex - from)
         val playable = tracks.filter(isAvailable)
         // The track that was asked for is out of reach, or nothing is: say so and leave the queue alone.
         if (tracks.isNotEmpty() && (playable.isEmpty() || (start != null && !isAvailable(start)))) {
@@ -149,19 +173,29 @@ class PlaybackController(
      * Completes the queue begun by [playNow]: puts the tracks of [all] before and after [anchor] around it,
      * without interrupting it. Does nothing if the queue has changed since (another play, a clear, an add).
      */
-    fun fillAround(anchor: TrackRow, all: List<TrackRow>) = run { c ->
-        if (c.mediaItemCount != 1 || c.getMediaItemAt(0).mediaId != MediaItems.mediaId(anchor.id)) return@run
-        val at = all.indexOfFirst { it.id == anchor.id }
-        if (at < 0) return@run
-        val before = all.subList(0, at).filter(isAvailable).map(MediaItems::of)
-        val after = all.subList(at + 1, all.size).filter(isAvailable).map(MediaItems::of)
-        if (after.isNotEmpty()) c.addMediaItems(after)
-        if (before.isNotEmpty()) c.addMediaItems(0, before)
+    suspend fun fillAround(anchor: TrackRow, all: List<TrackRow>) {
+        val whole = all.indexOfFirst { it.id == anchor.id }
+        if (whole < 0) return
+        val (part, from) = window(all, whole)
+        val at = whole - from
+        // Building thousands of items is work for a background thread, not the one that draws the screen.
+        val (before, after) = withContext(Dispatchers.Default) {
+            part.subList(0, at).filter(isAvailable).map(MediaItems::of) to
+                part.subList(at + 1, part.size).filter(isAvailable).map(MediaItems::of)
+        }
+        run { c ->
+            if (c.mediaItemCount != 1 || c.getMediaItemAt(0).mediaId != MediaItems.mediaId(anchor.id)) return@run
+            if (after.isNotEmpty()) c.addMediaItems(after)
+            if (before.isNotEmpty()) c.addMediaItems(0, before)
+        }
     }
 
     /** Replaces the queue with [tracks] in list order, shuffle mode on, starting at a random track. */
     fun playShuffled(tracks: List<TrackRow>) {
-        if (tracks.isNotEmpty()) play(tracks, tracks.indices.random(), shuffle = true)
+        if (tracks.isEmpty()) return
+        // A random pick when the list is longer than the queue can hold, so every track has a chance.
+        val picked = if (tracks.size > MAX_QUEUE) tracks.shuffled().take(MAX_QUEUE) else tracks
+        play(picked, picked.indices.random(), shuffle = true)
     }
 
     private fun reportUnavailable() {
@@ -178,7 +212,7 @@ class PlaybackController(
 
     /** Appends [tracks] to the end of the queue. */
     fun enqueue(tracks: List<TrackRow>) {
-        val playable = tracks.filter(isAvailable)
+        val playable = tracks.take(MAX_QUEUE).filter(isAvailable)
         if (tracks.isNotEmpty() && playable.isEmpty()) reportUnavailable() else enqueueItems(playable.map(MediaItems::of))
     }
 
@@ -270,6 +304,7 @@ class PlaybackController(
             durationMs = player.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET } ?: 0,
             queueSize = player.mediaItemCount,
             currentIndex = if (player.mediaItemCount == 0) -1 else player.currentMediaItemIndex,
+            hasNext = player.hasNextMediaItem(),
             shuffle = player.shuffleModeEnabled,
             repeatMode = player.repeatMode,
             error = _state.value.error,

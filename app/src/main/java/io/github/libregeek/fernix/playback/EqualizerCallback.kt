@@ -3,6 +3,7 @@ package io.github.libregeek.fernix.playback
 
 import android.os.Bundle
 import androidx.annotation.OptIn
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
@@ -19,9 +20,20 @@ class EqualizerCallback(private val engine: EqualizerEngine) : MediaSession.Call
         val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
             .apply { EqualizerCommands.ALL.forEach { add(SessionCommand(it, Bundle.EMPTY)) } }
             .build()
-        return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+        val result = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
             .setAvailableSessionCommands(commands)
-            .build()
+        // What the notification controller may do is what the system's media session shows. Without the timeline
+        // the system session carries no queue: Bluetooth (AVRCP) re-reads a published queue on every callback, and
+        // with a queue of thousands of tracks that stalled its main thread for minutes, until the Bluetooth service
+        // was killed. The app's own controller keeps the timeline, so the Queue screen is unaffected.
+        if (session.isMediaNotificationController(controller)) {
+            result.setAvailablePlayerCommands(
+                MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
+                    .remove(Player.COMMAND_GET_TIMELINE)
+                    .build(),
+            )
+        }
+        return result.build()
     }
 
     override fun onCustomCommand(

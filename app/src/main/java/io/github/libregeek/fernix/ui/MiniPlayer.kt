@@ -68,7 +68,7 @@ fun MiniPlayer(
                         contentDescription = stringResource(if (state.isPlaying) R.string.pause else R.string.play),
                     )
                 }
-                IconButton(onClick = onNext) {
+                IconButton(onClick = onNext, enabled = state.hasNext) {
                     Icon(painterResource(R.drawable.ic_skip_next), stringResource(R.string.next))
                 }
             }
